@@ -1,0 +1,439 @@
+import asyncio
+import sqlite3
+import random
+from datetime import datetime, timedelta
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+import logging
+
+# ========== КОНФИГУРАЦИЯ ==========
+TOKEN = "8547271287:AAF8sh3-F-OuaC0Eukv5osN3fpuHO--mJ5o"  # Твой токен
+
+# Инициализация бота
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+logging.basicConfig(level=logging.INFO)
+
+# ========== БАЗА ДАННЫХ ==========
+def init_db():
+    conn = sqlite3.connect('pets.db')
+    cursor = conn.cursor()
+    
+    # Таблица пользователей
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    ''')
+    
+    # Таблица питомцев
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS pets (
+        pet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        pet_type TEXT,
+        pet_gender TEXT,
+        pet_name TEXT,
+        happiness INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        deleted_at TIMESTAMP NULL,
+        FOREIGN KEY (user_id) REFERENCES users (user_id)
+    )
+    ''')
+    
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
+def get_db_connection():
+    return sqlite3.connect('pets.db')
+
+def format_time(created_at):
+    """Форматирует время в возраст питомца"""
+    created = datetime.fromisoformat(created_at)
+    now = datetime.now()
+    diff = now - created
+    
+    hours = diff.total_seconds() // 3600
+    days = hours // 24
+    
+    if days > 0:
+        return f"{int(days)} дней, {int(hours % 24)} часов"
+    else:
+        return f"{int(hours)} часов"
+
+def get_user_pet(user_id):
+    """Получает активного питомца пользователя"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT * FROM pets 
+        WHERE user_id = ? AND deleted_at IS NULL 
+        ORDER BY pet_id DESC LIMIT 1
+    ''', (user_id,))
+    pet = cursor.fetchone()
+    conn.close()
+    return pet
+
+def update_happiness(user_id, amount):
+    """Увеличивает уровень счастья питомца"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+        UPDATE pets 
+        SET happiness = happiness + ? 
+        WHERE user_id = ? AND deleted_at IS NULL
+    ''', (amount, user_id))
+    conn.commit()
+    conn.close()
+
+# ========== ИНЛАЙН-КНОПКИ ==========
+def start_keyboard():
+    """Клавиатура для /start"""
+    keyboard = InlineKeyboardBuilder()
+    keyboard.add(InlineKeyboardButton(
+        text="➕ Добавить в группу", 
+        url="https://t.me/PetGrowerBot?startgroup=true"
+    ))
+    return keyboard.as_markup()
+
+def pet_type_keyboard():
+    """Выбор типа питомца (кот/собака)"""
+    keyboard = InlineKeyboardBuilder()
+    keyboard.add(InlineKeyboardButton(text="🐶 Собака", callback_data="pet_dog"))
+    keyboard.add(InlineKeyboardButton(text="🐱 Кот", callback_data="pet_cat"))
+    return keyboard.as_markup()
+
+def confirm_delete_keyboard():
+    """Подтверждение удаления питомца"""
+    keyboard = InlineKeyboardBuilder()
+    keyboard.add(InlineKeyboardButton(text="✅ Да, удалить", callback_data="delete_confirm"))
+    keyboard.add(InlineKeyboardButton(text="❌ Нет, оставить", callback_data="delete_cancel"))
+    return keyboard.as_markup()
+
+# ========== ОБРАБОТЧИКИ КОМАНД ==========
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    """Обработчик команды /start"""
+    user_id = message.from_user.id
+    username = message.from_user.username or message.from_user.first_name
+    
+    # Регистрируем пользователя
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)', 
+                   (user_id, username))
+    conn.commit()
+    conn.close()
+    
+    # Отправляем приветственное сообщение
+    welcome_text = (
+        "🐾 *Привет!* Ты можешь вырастить своего питомца прямо в чате с друзьями!\n\n"
+        "Нажми кнопку ниже, чтобы добавить меня в группу."
+    )
+    
+    await message.answer(welcome_text, 
+                        reply_markup=start_keyboard(),
+                        parse_mode="Markdown")
+
+@dp.message(F.text == ".пит сам")
+async def cmd_pet_self(message: types.Message):
+    """Создание питомца для себя"""
+    user_id = message.from_user.id
+    
+    # Проверяем, есть ли уже питомец
+    existing_pet = get_user_pet(user_id)
+    if existing_pet:
+        await message.answer("❌ У тебя уже есть питомец! Используй .пит статус")
+        return
+    
+    # Предлагаем выбрать тип питомца
+    await message.answer(
+        "✨ *Отлично!* Кто это будет?",
+        reply_markup=pet_type_keyboard(),
+        parse_mode="Markdown"
+    )
+
+@dp.message(F.text.startswith(".пит "))
+async def cmd_pet_commands(message: types.Message):
+    """Обработчик всех команд с .пит"""
+    text = message.text.lower().strip()
+    user_id = message.from_user.id
+    pet = get_user_pet(user_id)
+    
+    if not pet:
+        await message.answer("❌ У тебя еще нет питомца! Напиши `.пит сам`")
+        return
+    
+    # Разбираем команду
+    parts = text.split()
+    
+    if len(parts) >= 3 and parts[1].startswith("@"):
+        # Команда .пит @username
+        await message.answer("🤝 *Функция совместного питомца скоро будет добавлена!*", 
+                           parse_mode="Markdown")
+    
+    elif len(parts) == 2:
+        command = parts[1]
+        
+        if command == "статус":
+            # Вывод полной статистики
+            pet_id, user_id, pet_type, pet_gender, pet_name, happiness, created_at, deleted_at = pet
+            
+            # Эмодзи для типа
+            type_emoji = "🐶" if pet_type == "dog" else "🐱"
+            gender_emoji = "👦" if pet_gender == "male" else "👧"
+            
+            # Возраст
+            age = format_time(created_at)
+            
+            # Генерация ASCII-арта
+            if pet_type == "dog":
+                ascii_art = """
+                / \\__
+               (    @\\___
+               /         O
+              /   (_____/
+             /_____/   U
+                """
+            else:
+                ascii_art = """
+                 /\\_/\\
+                ( o.o )
+                 > ^ <
+                """
+            
+            # Сообщение со статистикой
+            status_text = (
+                f"{ascii_art}\n\n"
+                f"📊 *СТАТИСТИКА ПИТОМЦА*\n\n"
+                f"🏷 *Имя:* {pet_name}\n"
+                f"🎭 *Тип:* {type_emoji} {'Собака' if pet_type == 'dog' else 'Кот'}\n"
+                f"👫 *Пол:* {gender_emoji} {'Мальчик' if pet_gender == 'male' else 'Девочка'}\n"
+                f"📅 *Возраст:* {age}\n"
+                f"😊 *Уровень счастья:* {happiness}\n\n"
+                f"_Используй .пит кормить, .пит играть, .пит активность_"
+            )
+            
+            await message.answer(status_text, parse_mode="Markdown")
+        
+        elif command == "кормить":
+            # Кормление питомца
+            food_items = ["🍖 мясо", "🥩 стейк", "🍗 курочка", "🐟 рыбка", "🥛 молоко", "🧀 сыр"]
+            food = random.choice(food_items)
+            happiness_gain = random.randint(10, 100)
+            
+            update_happiness(user_id, happiness_gain)
+            
+            response = (
+                f"🍽 *Вы покормили {pet[4]} {food}!*\n\n"
+                f"😊 Счастье выросло на *+{happiness_gain}*\n"
+                f"📈 Теперь уровень счастья: *{pet[5] + happiness_gain}*"
+            )
+            await message.answer(response, parse_mode="Markdown")
+        
+        elif command == "играть":
+            # Игра с питомцем
+            games = ["в мячик 🏀", "в догонялки 🏃", "с игрушкой 🧸", "в прятки 🙈"]
+            game = random.choice(games)
+            happiness_gain = random.randint(5, 50)
+            
+            update_happiness(user_id, happiness_gain)
+            
+            response = (
+                f"🎮 *Вы поиграли с {pet[4]} {game}!*\n\n"
+                f"😊 Счастье выросло на *+{happiness_gain}*\n"
+                f"📈 Теперь уровень счастья: *{pet[5] + happiness_gain}*"
+            )
+            await message.answer(response, parse_mode="Markdown")
+        
+        elif command == "активность":
+            # Активность с питомцем
+            activities = ["погуляли в парке 🌳", "сходили на озеро 🏞", "побегали на стадионе 🏟", "покатались на машине 🚗"]
+            activity = random.choice(activities)
+            happiness_gain = random.randint(10, 90)
+            
+            update_happiness(user_id, happiness_gain)
+            
+            response = (
+                f"🚶 *Вы {activity} с {pet[4]}!*\n\n"
+                f"😊 Счастье выросло на *+{happiness_gain}*\n"
+                f"📈 Теперь уровень счастья: *{pet[5] + happiness_gain}*"
+            )
+            await message.answer(response, parse_mode="Markdown")
+        
+        elif command == "удалить":
+            # Удаление питомца
+            await message.answer(
+                "⚠️ *Вы уверены, что хотите удалить питомца?*\n\n"
+                "_У вас будет 3 дня чтобы вернуть его_",
+                reply_markup=confirm_delete_keyboard(),
+                parse_mode="Markdown"
+            )
+    
+    else:
+        await message.answer("❌ Неизвестная команда. Напиши `/help` для списка команд", 
+                           parse_mode="Markdown")
+
+@dp.message(Command("help"))
+async def cmd_help(message: types.Message):
+    """Справка по командам"""
+    help_text = (
+        "🐾 *ПОМОЩЬ ПО КОМАНДАМ*\n\n"
+        
+        "*/start* - Начать работу с ботом\n\n"
+        
+        "*Команды с .пит:*\n"
+        "`.пит сам` - Создать своего питомца\n"
+        "`.пит @username` - Создать питомца с другом (скоро)\n"
+        "`.пит статус` - Полная статистика питомца\n"
+        "`.пит кормить` - Покормить питомца (+10-100 счастья)\n"
+        "`.пит играть` - Поиграть с питомцем (+5-50 счастья)\n"
+        "`.пит активность` - Активность с питомцем (+10-90 счастья)\n"
+        "`.пит удалить` - Удалить питомца (можно вернуть за 3 дня)\n\n"
+        
+        "*Правила:*\n"
+        "• Уровень счастья растет бесконечно 🚀\n"
+        "• Заботься о питомце каждый день!\n"
+        "• Приглашай друзей в группу!"
+    )
+    
+    await message.answer(help_text, parse_mode="Markdown")
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}))
+async def group_welcome(message: types.Message):
+    """Приветствие в группе"""
+    if message.text and "/start" in message.text:
+        welcome_text = (
+            "👋 *Всем привет!* Ты можешь вырастить своего питомца прямо в чате с друзьями!\n\n"
+            "🐾 Просто напиши `.пит сам` или `.пит @username` с которым хочешь питомца!\n\n"
+            "*Теперь ты знаешь пару команд!* 😉"
+        )
+        await message.answer(welcome_text, parse_mode="Markdown")
+
+# ========== ОБРАБОТЧИКИ CALLBACK ==========
+@dp.callback_query(F.data.startswith("pet_"))
+async def process_pet_type(callback: CallbackQuery):
+    """Обработка выбора типа питомца"""
+    user_id = callback.from_user.id
+    pet_type = callback.data.split("_")[1]  # dog или cat
+    
+    # Определяем пол (50/50)
+    pet_gender = "male" if random.random() > 0.5 else "female"
+    gender_text = "мальчик" if pet_gender == "male" else "девочка"
+    
+    # Сохраняем питомца без имени пока
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO pets (user_id, pet_type, pet_gender, pet_name, happiness)
+        VALUES (?, ?, ?, ?, ?)
+    ''', (user_id, pet_type, pet_gender, "Безымянный", 0))
+    conn.commit()
+    conn.close()
+    
+    # Ответ пользователю
+    type_emoji = "🐶" if pet_type == "dog" else "🐱"
+    gender_emoji = "👦" if pet_gender == "male" else "👧"
+    
+    await callback.message.edit_text(
+        f"{type_emoji} *Отлично! Вам достался {gender_text} {gender_emoji}*\n\n"
+        f"✨ *Как его будут звать?*\n"
+        f"Напиши `.пит имя ТВОЕ_ИМЯ` (например: `.пит имя Барсик`)",
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.message(F.text.startswith(".пит имя "))
+async def process_pet_name(message: types.Message):
+    """Установка имени питомца"""
+    user_id = message.from_user.id
+    pet = get_user_pet(user_id)
+    
+    if not pet:
+        await message.answer("❌ Сначала создай питомца через `.пит сам`")
+        return
+    
+    # Извлекаем имя (все что после ".пит имя ")
+    pet_name = message.text[9:].strip()
+    
+    if len(pet_name) < 2 or len(pet_name) > 20:
+        await message.answer("❌ Имя должно быть от 2 до 20 символов")
+        return
+    
+    # Обновляем имя в БД
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('UPDATE pets SET pet_name = ? WHERE pet_id = ?', 
+                   (pet_name, pet[0]))
+    conn.commit()
+    conn.close()
+    
+    # Поздравляем
+    pet_type = "🐶 Собака" if pet[2] == "dog" else "🐱 Кот"
+    pet_gender = "👦 мальчик" if pet[3] == "male" else "👧 девочка"
+    
+    await message.answer(
+        f"🎉 *Поздравляем! У вас появился питомец!*\n\n"
+        f"🏷 *Имя:* {pet_name}\n"
+        f"🎭 *Тип:* {pet_type}\n"
+        f"👫 *Пол:* {pet_gender}\n\n"
+        f"💡 *Теперь ты можешь:*\n"
+        f"• Смотреть статистику: `.пит статус`\n"
+        f"• Кормить питомца: `.пит кормить`\n"
+        f"• Играть с ним: `.пит играть`\n"
+        f"• Гулять вместе: `.пит активность`\n\n"
+        f"*Ухаживай за своим питомцем!* 🐾",
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(F.data == "delete_confirm")
+async def confirm_delete(callback: CallbackQuery):
+    """Подтверждение удаления питомца"""
+    user_id = callback.from_user.id
+    pet = get_user_pet(user_id)
+    
+    if pet:
+        # Устанавливаем время удаления
+        delete_time = datetime.now()
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('UPDATE pets SET deleted_at = ? WHERE pet_id = ?', 
+                       (delete_time.isoformat(), pet[0]))
+        conn.commit()
+        conn.close()
+        
+        await callback.message.edit_text(
+            f"😢 *{pet[4]} был удален...*\n\n"
+            f"⚠️ *У вас есть 3 дня чтобы вернуть питомца!*\n"
+            f"Напиши `.пит вернуть` до {delete_time + timedelta(days=3):%d.%m.%Y %H:%M}",
+            parse_mode="Markdown"
+        )
+    else:
+        await callback.message.edit_text("❌ У тебя нет питомца для удаления")
+    
+    await callback.answer()
+
+@dp.callback_query(F.data == "delete_cancel")
+async def cancel_delete(callback: CallbackQuery):
+    """Отмена удаления"""
+    await callback.message.edit_text("✅ Удаление отменено! Твой питомец в безопасности! 🐾")
+    await callback.answer()
+
+# ========== ЗАПУСК БОТА ==========
+async def main():
+    print("🤖 Бот запускается...")
+    print(f"👤 Бот: @{(await bot.get_me()).username}")
+    print("📊 База данных инициализирована")
+    print("✅ Готов к работе!")
+    
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
